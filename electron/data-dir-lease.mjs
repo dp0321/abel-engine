@@ -59,6 +59,39 @@ function bootSession() {
   return cachedBootSession;
 }
 
+/**
+ * A hardware identity that survives reboots and host renames. macOS renames the host on another network (Mac.lan,
+ * Dions-MacBook-Pro.local) and a reboot changes the boot session, so after both the previous run's lease used to read
+ * as "another machine" and every restart was refused until someone deleted it by hand. Only a one-way hash of the
+ * platform UUID is stored. Elsewhere null: a container shares its host's /etc/machine-id, so it cannot tell them apart.
+ */
+let cachedMachineId;
+
+function readMachineId() {
+  try {
+    if (process.platform === "darwin") {
+      const out = execFileSync("/usr/sbin/ioreg", ["-rd1", "-c", "IOPlatformExpertDevice"], {
+        encoding: "utf8",
+        timeout: 5_000,
+        stdio: ["ignore", "pipe", "ignore"],
+      });
+      const uuid = /"IOPlatformUUID"\s*=\s*"([0-9A-Fa-f-]{16,64})"/.exec(out)?.[1];
+      if (uuid) return createHash("sha256").update(`openmausbot-machine:${uuid.toUpperCase()}`).digest("hex").slice(0, 32);
+    }
+  } catch {
+  }
+  return null;
+}
+
+function machineId() {
+  if (cachedMachineId === undefined) cachedMachineId = readMachineId();
+  return cachedMachineId;
+}
+
+function isMachineIdentity(value) {
+  return value === null || (typeof value === "string" && /^[0-9a-f]{32}$/.test(value));
+}
+
 function uptimeMs() {
   const seconds = uptime();
   return Number.isFinite(seconds) && seconds >= 0 ? Math.floor(seconds * 1000) : 0;
@@ -142,7 +175,10 @@ function sameMachine(record) {
   if (fromAnotherPidNamespace(record)) return false;
   if (record.host === hostname()) return true;
   const boot = bootSession();
-  return boot !== null && typeof record.boot === "string" && record.boot === boot;
+  if (boot !== null && typeof record.boot === "string" && record.boot === boot) return true;
+  // Renamed host after a reboot: the hardware identity still proves this machine.
+  const machine = machineId();
+  return machine !== null && typeof record.machine === "string" && record.machine === machine;
 }
 
 function otherMachineAdvice(path, t) {
@@ -166,6 +202,7 @@ function isLeaseOwner(value) {
     // Optional so an older build's lease stays readable during an upgrade.
     && (value.boot === undefined || isBootIdentity(value.boot))
     && (value.uptime === undefined || (Number.isInteger(value.uptime) && value.uptime >= 0))
+    && (value.machine === undefined || isMachineIdentity(value.machine))
     && (value.ns === undefined || isPidNamespace(value.ns))
     && (value.start === undefined || isStartTicks(value.start));
 }
@@ -343,6 +380,7 @@ function claimReaperAuthority(leasePath, expected) {
       token: randomUUID(),
       createdAt: Date.now(),
       boot: bootSession(),
+      machine: machineId(),
       uptime: uptimeMs(),
       ...processIdentity(),
       targetToken: expected.token,
@@ -491,6 +529,7 @@ function acquireDataDirLeaseInternal(dataDir, options = {}) {
     token: randomUUID(),
     createdAt: Date.now(),
     boot: bootSession(),
+    machine: machineId(),
     uptime: uptimeMs(),
     ...processIdentity(),
   };

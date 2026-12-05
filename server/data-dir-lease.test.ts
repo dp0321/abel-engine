@@ -63,7 +63,7 @@ describe("OpenMausBot data-directory lease", () => {
     // across a restart cannot be mistaken for a live owner, and ns/start which
     // pid namespace and process, so a container's reused pid cannot either.
     // Each is null where the platform does not expose it.
-    const { boot, ns, start, ...rest } = stored;
+    const { boot, machine, ns, start, ...rest } = stored;
     expect(rest).toEqual({
       version: 1,
       pid: process.pid,
@@ -73,9 +73,10 @@ describe("OpenMausBot data-directory lease", () => {
       uptime: expect.any(Number),
     });
     expect(boot === null || (typeof boot === "string" && boot.length > 0)).toBe(true);
+    expect(process.platform === "darwin" ? /^[0-9a-f]{32}$/.test(machine) : machine === null).toBe(true);
     expect(process.platform === "linux" ? /^[1-9]\d*$/.test(ns) && Number.isSafeInteger(start) : ns === null && start === null).toBe(true);
     expect(Object.keys(stored).sort()).toEqual(
-      ["boot", "createdAt", "host", "ns", "pid", "start", "token", "uptime", "version"],
+      ["boot", "createdAt", "host", "machine", "ns", "pid", "start", "token", "uptime", "version"],
     );
     expect(() => acquireDataDirLease(dir)).toThrow(/already using this data directory/i);
 
@@ -83,6 +84,32 @@ describe("OpenMausBot data-directory lease", () => {
     expect(lease.release()).toBe(false);
     const replacement = acquireDataDirLease(dir);
     expect(replacement.release()).toBe(true);
+  });
+
+  it.runIf(process.platform === "darwin")("recovers its own lease after a reboot that also renamed the host", () => {
+    // The Dec 2 outage: written as host "Mac.lan" in an earlier boot, read back as "Dions-MacBook-Pro.local".
+    const dir = tempDataDir();
+    const path = join(dir, "openmausbot-server.lease");
+    const lease = acquireDataDirLease(dir);
+    const mine = JSON.parse(readFileSync(path, "utf8"));
+    expect(lease.release()).toBe(true);
+    const stale = {
+      ...mine,
+      pid: 999_999,
+      host: `${hostname()}-renamed.lan`,
+      token: randomUUID(),
+      boot: "00000000-0000-4000-8000-000000000000",
+      uptime: 9_999_999_999,
+      start: null,
+    };
+    writeFileSync(path, `${JSON.stringify(stale)}\n`, { mode: 0o600 });
+    const recovered = acquireDataDirLease(dir);
+    expect(JSON.parse(readFileSync(path, "utf8")).pid).toBe(process.pid);
+    expect(recovered.release()).toBe(true);
+
+    // Without the hardware identity (another computer sharing the folder) it is still refused.
+    writeFileSync(path, `${JSON.stringify({ ...stale, machine: "0".repeat(32) })}\n`, { mode: 0o600 });
+    expect(() => acquireDataDirLease(dir)).toThrow(/another machine/i);
   });
 
   it("will not release a lease whose owner token changed", () => {
